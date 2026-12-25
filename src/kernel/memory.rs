@@ -52,6 +52,38 @@ impl MemoryKernel {
         self.strength[to] = Self::NEW_STRENGTH;
     }
 
+    /// Anti-Hebbian step for a kernel that fired although `winner` matched the input better.
+    ///
+    /// Only the active connections it shares with the winner lose 1. One that reaches zero moves to a
+    /// bit that belongs to this kernel's `own` pattern but is absent from the current input, so the
+    /// kernel comes to rely on what makes the two patterns different. `own` is the input it last won.
+    /// Without `own`, the connection moves to a random inactive bit.
+    pub fn separate<R: rand::Rng + ?Sized>(&mut self, input: &BitVector, winner: &BitVector, own: Option<&BitVector>, rng: &mut R) {
+        let (mut spent, mut ties) = (None, 0);
+        for w in 0..self.input_mask.word_len() {
+            let mut shared = self.input_mask.word(w) & winner.word(w) & input.word(self.input_idx + w);
+            while shared != 0 {
+                let bit = w * 64 + shared.trailing_zeros() as usize;
+                shared &= shared - 1;
+                self.strength[bit] = self.strength[bit].saturating_sub(1);
+                if self.strength[bit] == 0 {
+                    ties += 1;
+                    if rng.gen_range(0..ties) == 0 {
+                        spent = Some(bit);
+                    }
+                }
+            }
+        }
+        let Some(from) = spent else { return };
+        let missing = |w: usize| {
+            let own = own.map_or(u64::MAX, |o| o.word(self.input_idx + w));
+            own & !input.word(self.input_idx + w) & !self.input_mask.word(w)
+        };
+        if let Some(to) = Self::random_bit(self.input_mask.word_len(), missing, rng) {
+            self.move_connection(from, to);
+        }
+    }
+
     /// Update strengths and return the connection that ran out, if any (random among ties).
     fn update_strengths<R: rand::Rng + ?Sized>(&mut self, input: &BitVector, inhibited: bool, rng: &mut R) -> Option<usize> {
         let (mut spent, mut ties) = (None, 0);
@@ -85,14 +117,18 @@ impl MemoryKernel {
             let a = input.word(self.input_idx + w);
             (if active { a } else { !a }) & !self.input_mask.word(w)
         };
-        let words = self.input_mask.word_len();
-        let total: usize = (0..words).map(|w| candidates(w).count_ones() as usize).sum();
+        Self::random_bit(self.input_mask.word_len(), candidates, rng)
+    }
+
+    /// A random set bit across `words` words, each given by `word(w)`.
+    fn random_bit<R: rand::Rng + ?Sized>(words: usize, word: impl Fn(usize) -> u64, rng: &mut R) -> Option<usize> {
+        let total: usize = (0..words).map(|w| word(w).count_ones() as usize).sum();
         if total == 0 {
             return None;
         }
         let mut n = rng.gen_range(0..total);
         for w in 0..words {
-            let mut c = candidates(w);
+            let mut c = word(w);
             let ones = c.count_ones() as usize;
             if n < ones {
                 for _ in 0..n {
@@ -202,6 +238,29 @@ mod tests {
             let ctx = KernelContext { input: &input, inhibit: &inhibit, temperature, phase: 0 };
             assert_eq!(k.try_fire(&ctx, &mut out, &mut rng), expected);
         }
+    }
+
+    #[test]
+    fn separating_moves_only_shared_connections_onto_the_difference() {
+        // Own pattern: bits 0-3. Current input: bits 0,1,4,5. The patterns share bits 0 and 1.
+        let mut rng = StdRng::seed_from_u64(6);
+        let (own, input, winner) = (
+            BitVector::from_words(vec![0b001111]),
+            BitVector::from_words(vec![0b110011]),
+            BitVector::from_words(vec![0b110011]),
+        );
+        let mut k = kernel(0b0011);
+        for _ in 0..2 * MemoryKernel::NEW_STRENGTH {
+            k.separate(&input, &winner, Some(&own), &mut rng);
+        }
+        assert_eq!(k.input_mask.word(0), 0b1100, "both shared connections moved to the bits only its own pattern has");
+
+        // Connections the winner does not have are left alone.
+        let mut k = kernel(0b0011);
+        for _ in 0..50 {
+            k.separate(&input, &BitVector::from_words(vec![0b110000]), Some(&own), &mut rng);
+        }
+        assert_eq!((k.input_mask.word(0), k.strength(0)), (0b0011, MemoryKernel::NEW_STRENGTH));
     }
 
     #[test]

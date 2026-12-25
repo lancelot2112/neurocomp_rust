@@ -16,6 +16,9 @@
 //!
 //! Compete, CompeteRandom and Off also take switches, for example `Compete+anti+plateau+priming`:
 //!   anti      the runner-up at each location is inhibited, so if it fires it searches
+//!   separate  the runner-up, if it fires, gives up only connections it shares with the winner and
+//!             moves them to what is missing from the image but was in the last image it won
+//!   blind     like separate, but the connections move to random inactive inputs
 //!   plateau   the best match learns from half its threshold, even if it does not fire
 //!   priming   each location shifts its temperature, per image, until about the target share of its
 //!             kernels fires. It also applies when the layer is only being read
@@ -81,6 +84,8 @@ const LEARNERS: [Learner; 7] = [
 struct Condition {
     learner: Learner,
     anti: bool,
+    separate: bool,
+    blind: bool,
     plateau: bool,
     priming: bool,
     priming_first_only: bool,
@@ -95,10 +100,12 @@ impl Condition {
         let mut parts = name.split('+');
         let first = parts.next().unwrap();
         let learner = *LEARNERS.iter().find(|l| format!("{l:?}") == first).unwrap_or_else(|| panic!("unknown condition {first}"));
-        let mut cond = Condition { learner, anti: false, plateau: false, priming: false, priming_first_only: false };
+        let mut cond = Condition { learner, anti: false, separate: false, blind: false, plateau: false, priming: false, priming_first_only: false };
         for switch in parts {
             match switch {
                 "anti" => cond.anti = true,
+                "separate" => cond.separate = true,
+                "blind" => cond.blind = true,
                 "plateau" => cond.plateau = true,
                 "priming" => cond.priming = true,
                 "priming1" => cond.priming_first_only = true,
@@ -253,6 +260,7 @@ fn train_location(kernels: usize, context: &[usize], input: &Bits, labels: &[usi
     let inhibited = BitVector::new(64, Some(u64::MAX));
     let mut out = BitVector::new(64, Some(0));
     let mut wins = vec![0u32; kernels];
+    let mut last_won: Vec<Option<BitVector>> = vec![None; kernels];
     let mut order: Vec<usize> = (0..labels.len()).collect();
     order.shuffle(&mut rng);
     for i in order {
@@ -265,7 +273,7 @@ fn train_location(kernels: usize, context: &[usize], input: &Bits, labels: &[usi
         let score = |k: usize| (counts[k], std::cmp::Reverse(wins[k]));
         let winner = (0..kernels).max_by_key(|&k| score(k)).unwrap();
         let runner_up = (0..kernels).filter(|&k| k != winner).max_by_key(|&k| score(k)).unwrap();
-        let learners = if !competing { 0..kernels } else { 0..1 + cond.anti as usize };
+        let learners = if !competing { 0..kernels } else { 0..1 + (cond.anti || cond.separate || cond.blind) as usize };
         for n in learners {
             let k = if competing { [winner, runner_up][n] } else { n };
             let strengthen = if competing { n == 0 } else { k % CLASSES == teacher };
@@ -276,6 +284,7 @@ fn train_location(kernels: usize, context: &[usize], input: &Bits, labels: &[usi
             if skip || level < needed as i64 {
                 continue;
             }
+            let winner_mask = units[winner].input_mask.clone();
             let unit = &mut units[k];
             wins[k] += 1;
             let before = unit.input_mask.clone();
@@ -285,9 +294,16 @@ fn train_location(kernels: usize, context: &[usize], input: &Bits, labels: &[usi
                 } else {
                     x.mask_move_random_connected_and_set(0, &mut unit.input_mask, &mut rng);
                 }
+            } else if competing && !strengthen && (cond.separate || cond.blind) {
+                if cond.blind || last_won[k].is_some() {
+                    unit.separate(&x, &winner_mask, last_won[k].as_ref().filter(|_| cond.separate), &mut rng);
+                }
             } else {
                 let inhibit = if strengthen { &clear } else { &inhibited };
                 unit.try_fire(&KernelContext { input: &x, inhibit, temperature, phase: 0 }, &mut out, &mut rng);
+            }
+            if strengthen && cond.separate {
+                last_won[k] = Some(x.clone());
             }
             if unit.input_mask.as_words() == before.as_words() {
                 continue;

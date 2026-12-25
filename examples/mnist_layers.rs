@@ -19,11 +19,16 @@
 //!   plateau   the best match learns from half its threshold, even if it does not fire
 //!   priming   each location shifts its temperature, per image, until about the target share of its
 //!             kernels fires. It also applies when the layer is only being read
+//!   priming1  priming in layer 1 only
 //!
 //! "one wide layer" is three independent copies of layer 1 read together. It has slightly more
 //! kernels than the three stacked layers, so it separates the value of depth from that of size.
 //!
-//! Usage: cargo run --release --example mnist_layers -- <mnist dir> <seeds> [condition ...]
+//! `shift=4` moves every digit by up to 4 pixels each way and `rotate=30` turns it by up to 30
+//! degrees either way. Each image is moved once, at random, in both training and test images.
+//! `preview` prints a few of the resulting digits and stops.
+//!
+//! Usage: cargo run --release --example mnist_layers -- <mnist dir> <seeds> [shift=N] [rotate=N] [preview] [condition ...]
 
 use neurocomp::bitvec::BitVector;
 use neurocomp::kernel::{KernelContext, KernelTrait, MemoryKernel};
@@ -78,19 +83,25 @@ struct Condition {
     anti: bool,
     plateau: bool,
     priming: bool,
+    priming_first_only: bool,
 }
 
 impl Condition {
+    fn at(self, depth: usize) -> Condition {
+        Condition { priming: self.priming || self.priming_first_only && depth == 0, ..self }
+    }
+
     fn parse(name: &str) -> Condition {
         let mut parts = name.split('+');
         let first = parts.next().unwrap();
         let learner = *LEARNERS.iter().find(|l| format!("{l:?}") == first).unwrap_or_else(|| panic!("unknown condition {first}"));
-        let mut cond = Condition { learner, anti: false, plateau: false, priming: false };
+        let mut cond = Condition { learner, anti: false, plateau: false, priming: false, priming_first_only: false };
         for switch in parts {
             match switch {
                 "anti" => cond.anti = true,
                 "plateau" => cond.plateau = true,
                 "priming" => cond.priming = true,
+                "priming1" => cond.priming_first_only = true,
                 _ => panic!("unknown switch {switch}"),
             }
         }
@@ -141,20 +152,51 @@ impl Bits {
 }
 
 struct Set {
+    pixels: Bits,
     patches: Bits,
     labels: Vec<usize>,
 }
 
-fn load(dir: &str, prefix: &str) -> Set {
+/// Rotates about the image center, then shifts. Bilinear sampling; anything outside is blank.
+fn warp(img: &[u8], degrees: f32, dx: f32, dy: f32) -> Vec<u8> {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let center = (SIDE as f32 - 1.0) / 2.0;
+    let at = |x: i32, y: i32| {
+        let inside = (0..SIDE as i32).contains(&x) && (0..SIDE as i32).contains(&y);
+        if inside { img[y as usize * SIDE + x as usize] as f32 } else { 0.0 }
+    };
+    (0..SIDE * SIDE)
+        .map(|i| {
+            let (x, y) = ((i % SIDE) as f32 - center - dx, (i / SIDE) as f32 - center - dy);
+            let (sx, sy) = (cos * x + sin * y + center, -sin * x + cos * y + center);
+            let (x0, y0) = (sx.floor(), sy.floor());
+            let (fx, fy) = (sx - x0, sy - y0);
+            let (x0, y0) = (x0 as i32, y0 as i32);
+            let top = at(x0, y0) * (1.0 - fx) + at(x0 + 1, y0) * fx;
+            let bottom = at(x0, y0 + 1) * (1.0 - fx) + at(x0 + 1, y0 + 1) * fx;
+            (top * (1.0 - fy) + bottom * fy).round() as u8
+        })
+        .collect()
+}
+
+fn load(dir: &str, prefix: &str, shift: i32, rotate: f32) -> Set {
     let read = |kind: &str, header: usize| {
         let path = format!("{dir}/{prefix}-{kind}-ubyte");
         std::fs::read(&path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"))[header..].to_vec()
     };
     let images = read("images-idx3", 16);
     let labels: Vec<usize> = read("labels-idx1", 8).into_iter().map(usize::from).collect();
+    let mut rng = StdRng::seed_from_u64(prefix.len() as u64); // different for "train" and "t10k"
     let words = PATCHES.side * PATCHES.side;
     let mut data = vec![0u64; labels.len() * words];
-    for (img, row) in images.chunks(SIDE * SIDE).zip(data.chunks_mut(words)) {
+    let pixel_words = (SIDE * SIDE).div_ceil(64);
+    let mut pixels = vec![0u64; labels.len() * pixel_words];
+    for (n, (img, row)) in images.chunks(SIDE * SIDE).zip(data.chunks_mut(words)).enumerate() {
+        let (degrees, dx, dy) = (rng.gen_range(-1.0..=1.0f32) * rotate, rng.gen_range(-shift..=shift), rng.gen_range(-shift..=shift));
+        let img = warp(img, degrees, dx as f32, dy as f32);
+        for (i, _) in img.iter().enumerate().filter(|(_, v)| **v >= PIXEL_ON) {
+            pixels[n * pixel_words + i / 64] |= 1 << (i % 64);
+        }
         for (p, word) in row.iter_mut().enumerate() {
             let (top, left) = (p / PATCHES.side * 4, p % PATCHES.side * 4);
             for b in 0..64 {
@@ -164,7 +206,7 @@ fn load(dir: &str, prefix: &str) -> Set {
             }
         }
     }
-    Set { patches: Bits { words, data }, labels }
+    Set { pixels: Bits { words: pixel_words, data: pixels }, patches: Bits { words, data }, labels }
 }
 
 /// The words of the layer below that one location reads.
@@ -272,6 +314,7 @@ fn train_location(kernels: usize, context: &[usize], input: &Bits, labels: &[usi
 
 /// Trains one layer and returns its output for each input set, plus moves per kernel.
 fn layer(depth: usize, input: &Bits, labels: &[usize], apply_to: &[&Bits], cfg: Config, cond: Condition, seed: u64) -> (Vec<Bits>, f64) {
+    let cond = cond.at(depth);
     let shape = &LAYERS[depth];
     let below = if depth == 0 { &PATCHES } else { &LAYERS[depth - 1] };
     let locations = shape.side * shape.side;
@@ -413,7 +456,7 @@ fn tune(train: &Set, name: &str, cond: Condition) -> Vec<Config> {
         for connections in [4, 8, 16] {
             for step in 0..4 {
                 let gains: &[u8] = if matches!(cond.learner, Learner::Off | Learner::NoMemory) { &[1] } else { &[1, 3] };
-                let (threshold, target) = if cond.priming { (connections / 2, [5, 10, 20, 40][step]) } else { (connections * (step + 1) / 4, 0) };
+                let (threshold, target) = if cond.at(depth).priming { (connections / 2, [5, 10, 20, 40][step]) } else { (connections * (step + 1) / 4, 0) };
                 grid.extend(gains.iter().map(|&gain| Config { connections, threshold, gain, target }));
             }
         }
@@ -436,9 +479,24 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let dir = args.get(1).expect("usage: mnist_layers <mnist dir> <seeds> [condition ...]");
     let seeds: u64 = args.get(2).map_or(3, |s| s.parse().unwrap());
-    let (train, test) = (load(dir, "train"), load(dir, "t10k"));
+    let option = |name: &str| args.iter().find_map(|a| a.strip_prefix(name)).map_or(0, |v| v.parse::<i32>().unwrap());
+    let (shift, rotate) = (option("shift="), option("rotate=") as f32);
+    let (train, test) = (load(dir, "train", shift, rotate), load(dir, "t10k", shift, rotate));
+    println!("shift up to {shift} pixels, rotate up to {rotate} degrees");
+    let on = |x: &Bits| x.data.iter().map(|w| w.count_ones() as f64).sum::<f64>() / x.len() as f64;
+    println!("pixels on per image: train {:.1}, test {:.1}", on(&train.pixels), on(&test.pixels));
+    if args.iter().any(|a| a == "preview") {
+        for y in (0..SIDE).step_by(2) {
+            let cell = |n: usize, x: usize| train.pixels.row(n)[(y * SIDE + x) / 64] >> ((y * SIDE + x) % 64) & 1 == 1;
+            println!("{}", (0..5).map(|n| (0..SIDE).map(|x| if cell(n, x) { '#' } else { '.' }).collect::<String>()).collect::<Vec<_>>().join("  "));
+        }
+        return;
+    }
+    let raw = |m: Linear| accuracy(&m, &test.pixels, &test.labels);
+    println!("raw pixels: count {:.2}  softmax {:.2}", raw(count_readout(&train.pixels, &train.labels)), raw(softmax_readout(&train.pixels, &train.labels, 8, 0)));
 
-    let names = if args.len() > 3 { args[3..].to_vec() } else { LEARNERS.iter().map(|l| format!("{l:?}")).collect() };
+    let given: Vec<String> = args.iter().skip(3).filter(|a| !a.contains('=')).cloned().collect();
+    let names = if !given.is_empty() { given } else { LEARNERS.iter().map(|l| format!("{l:?}")).collect() };
     for name in names {
         let cond = Condition::parse(&name);
         let configs = tune(&train, &name, cond);

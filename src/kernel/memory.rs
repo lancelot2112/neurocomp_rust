@@ -4,7 +4,11 @@ use crate::kernel::class::{KernelContext, KernelTrait};
 /// A dendrite kernel whose connections have a strength, so useful ones resist being moved.
 ///
 /// It fires like `SimpleKernel`: when popcount(input & input_mask) >= threshold.
-/// When it fires, every connection's strength changes and at most one connection moves:
+/// A positive temperature lowers that threshold and a negative one raises it.
+///
+/// It learns when the count reaches `plateau`. By default that equals the threshold, so only firing
+/// kernels learn. A lower plateau lets a kernel that came close learn without firing.
+/// When it learns, every connection's strength changes and at most one connection moves:
 /// - STRENGTHEN (not inhibited): active connections gain, inactive ones lose 1. A connection
 ///   at zero moves to a random ACTIVE + UNCONNECTED bit.
 /// - SEARCH (inhibited): active connections lose 1. A connection at zero moves to a random
@@ -15,6 +19,7 @@ pub struct MemoryKernel {
     pub output_mask: BitVector,
     pub output_idx: usize,
     pub threshold: usize,
+    pub plateau: usize,
     pub gain: u8,
     strength: Vec<u8>, // one per input_mask bit; meaningful only where the mask is set
 }
@@ -25,15 +30,19 @@ impl MemoryKernel {
 
     pub fn new(input_mask: BitVector, input_idx: usize, output_mask: BitVector, output_idx: usize, threshold: usize, gain: u8) -> Self {
         let strength = vec![Self::NEW_STRENGTH; input_mask.word_len() * 64];
-        Self { input_mask, input_idx, output_mask, output_idx, threshold, gain, strength }
+        Self { input_mask, input_idx, output_mask, output_idx, threshold, plateau: threshold, gain, strength }
     }
 
     pub fn strength(&self, bit: usize) -> u8 {
         self.strength[bit]
     }
 
+    pub fn count(&self, input: &BitVector) -> usize {
+        input.mask_and_count(self.input_idx, &self.input_mask, |a, m| a & m)
+    }
+
     pub fn fires(&self, input: &BitVector) -> bool {
-        input.mask_and_count(self.input_idx, &self.input_mask, |a, m| a & m) >= self.threshold
+        self.count(input) >= self.threshold
     }
 
     /// Move one connection. The new connection starts at `NEW_STRENGTH`.
@@ -99,7 +108,8 @@ impl MemoryKernel {
 
 impl KernelTrait for MemoryKernel {
     fn try_fire<R: rand::Rng + ?Sized>(&mut self, ctx: &KernelContext, out: &mut BitVector, rng: &mut R) -> bool {
-        if !self.fires(ctx.input) {
+        let count = self.count(ctx.input) as i64 + ctx.temperature as i64;
+        if count < self.plateau.min(self.threshold) as i64 {
             return false;
         }
         let inhibited = ctx.inhibit.bit_get(self.input_idx);
@@ -108,10 +118,11 @@ impl KernelTrait for MemoryKernel {
                 self.move_connection(from, to);
             }
         }
-        if !inhibited {
+        let fired = !inhibited && count >= self.threshold as i64;
+        if fired {
             out.mask_mut_or(self.output_idx, &self.output_mask);
         }
-        !inhibited
+        fired
     }
 
     fn word_range(&self) -> (usize, usize) {
@@ -164,6 +175,33 @@ mod tests {
         fire(&mut k, 0b1, true, &mut rng);
         assert_eq!(k.input_mask.word(0) & 0b1, 0);
         assert_eq!(k.input_mask.count_ones(), 1);
+    }
+
+    #[test]
+    fn a_plateau_lets_a_near_miss_learn_without_firing() {
+        let mut rng = StdRng::seed_from_u64(4);
+        let mut k = kernel(0b11);
+        k.threshold = 2;
+        k.plateau = 1;
+        for _ in 0..MemoryKernel::NEW_STRENGTH {
+            assert!(!fire(&mut k, 0b1101, false, &mut rng));
+        }
+        assert!(fire(&mut k, 0b1101, false, &mut rng), "learned the pattern, so it now fires");
+    }
+
+    #[test]
+    fn temperature_shifts_the_threshold() {
+        let mut rng = StdRng::seed_from_u64(5);
+        let input = BitVector::from_words(vec![0b1]);
+        let inhibit = BitVector::new(64, Some(0));
+        let mut out = BitVector::new(64, Some(0));
+        let mut k = kernel(0b11);
+        for (threshold, temperature, expected) in [(2, 0, false), (2, 1, true), (1, 0, true), (1, -1, false)] {
+            k.threshold = threshold;
+            k.plateau = threshold;
+            let ctx = KernelContext { input: &input, inhibit: &inhibit, temperature, phase: 0 };
+            assert_eq!(k.try_fire(&ctx, &mut out, &mut rng), expected);
+        }
     }
 
     #[test]

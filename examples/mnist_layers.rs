@@ -14,6 +14,12 @@
 //!   Compete   MemoryKernel, no labels: the best match at each location strengthens
 //!   CompeteRandom  Compete's schedule, but each move is random (the control for Compete)
 //!
+//! Compete, CompeteRandom and Off also take switches, for example `Compete+anti+plateau+priming`:
+//!   anti      the runner-up at each location is inhibited, so if it fires it searches
+//!   plateau   the best match learns from half its threshold, even if it does not fire
+//!   priming   each location shifts its temperature, per image, until about the target share of its
+//!             kernels fires. It also applies when the layer is only being read
+//!
 //! "one wide layer" is three independent copies of layer 1 read together. It has slightly more
 //! kernels than the three stacked layers, so it separates the value of depth from that of size.
 //!
@@ -47,7 +53,7 @@ const LAYERS: [Shape; 3] = [
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Condition {
+enum Learner {
     Off,
     Random,
     NoMemory,
@@ -56,21 +62,56 @@ enum Condition {
     Compete,
     CompeteRandom,
 }
-const CONDITIONS: [Condition; 7] = [
-    Condition::Off,
-    Condition::Random,
-    Condition::NoMemory,
-    Condition::Memory,
-    Condition::Shuffled,
-    Condition::Compete,
-    Condition::CompeteRandom,
+const LEARNERS: [Learner; 7] = [
+    Learner::Off,
+    Learner::Random,
+    Learner::NoMemory,
+    Learner::Memory,
+    Learner::Shuffled,
+    Learner::Compete,
+    Learner::CompeteRandom,
 ];
+
+#[derive(Clone, Copy)]
+struct Condition {
+    learner: Learner,
+    anti: bool,
+    plateau: bool,
+    priming: bool,
+}
+
+impl Condition {
+    fn parse(name: &str) -> Condition {
+        let mut parts = name.split('+');
+        let first = parts.next().unwrap();
+        let learner = *LEARNERS.iter().find(|l| format!("{l:?}") == first).unwrap_or_else(|| panic!("unknown condition {first}"));
+        let mut cond = Condition { learner, anti: false, plateau: false, priming: false };
+        for switch in parts {
+            match switch {
+                "anti" => cond.anti = true,
+                "plateau" => cond.plateau = true,
+                "priming" => cond.priming = true,
+                _ => panic!("unknown switch {switch}"),
+            }
+        }
+        cond
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Config {
     connections: usize,
     threshold: usize,
     gain: u8,
+    /// Priming only: number of kernels per 100 that should fire at each location.
+    target: usize,
+}
+
+/// Temperature that makes at least `target` percent of the kernels fire, or as many as match at all.
+fn primed_temperature(counts: &[usize], cfg: Config) -> i16 {
+    let wanted = (counts.len() * cfg.target).div_ceil(100);
+    let level = (1..=cfg.connections).rev().find(|&t| counts.iter().filter(|&&c| c >= t).count() >= wanted).unwrap_or(1);
+    cfg.threshold as i16 - level as i16
 }
 
 /// Bits for every image, `words` u64s each.
@@ -155,11 +196,15 @@ fn train_location(kernels: usize, context: &[usize], input: &Bits, labels: &[usi
     let mut units: Vec<MemoryKernel> = (0..kernels)
         .map(|_| {
             let mask = BitVector::from_bits(&rand::seq::index::sample(&mut rng, bits, cfg.connections).into_vec(), bits);
-            MemoryKernel::new(mask, 0, BitVector::from_bits(&[0], 64), 0, cfg.threshold, cfg.gain)
+            let mut unit = MemoryKernel::new(mask, 0, BitVector::from_bits(&[0], 64), 0, cfg.threshold, cfg.gain);
+            if cond.plateau {
+                unit.plateau = cfg.threshold.div_ceil(2);
+            }
+            unit
         })
         .collect();
     let mut moves = 0;
-    if cond == Condition::Off {
+    if cond.learner == Learner::Off {
         return Trained { kernels: units, moves };
     }
     let clear = BitVector::new(64, Some(0));
@@ -170,26 +215,29 @@ fn train_location(kernels: usize, context: &[usize], input: &Bits, labels: &[usi
     order.shuffle(&mut rng);
     for i in order {
         let x = gather(input.row(i), context);
-        let teacher = if cond == Condition::Shuffled { rng.gen_range(0..CLASSES) } else { labels[i] };
-        // Compete: best match, ties going to the kernel that has won least.
-        let winner = matches!(cond, Condition::Compete | Condition::CompeteRandom)
-            .then(|| {
-                let score = |k: usize| (x.mask_and_count(0, &units[k].input_mask, |a, m| a & m), std::cmp::Reverse(wins[k]));
-                (0..kernels).max_by_key(|&k| score(k)).unwrap()
-            });
-        for k in 0..kernels {
-            let unit = &mut units[k];
-            let strengthen = match winner {
-                Some(w) if w != k => continue,
-                Some(_) => true,
-                None => k % CLASSES == teacher,
-            };
-            if !strengthen && rng.gen_range(0..CLASSES - 1) != 0 || !unit.fires(&x) {
+        let teacher = if cond.learner == Learner::Shuffled { rng.gen_range(0..CLASSES) } else { labels[i] };
+        let competing = matches!(cond.learner, Learner::Compete | Learner::CompeteRandom);
+        let counts: Vec<usize> = units.iter().map(|u| u.count(&x)).collect();
+        let temperature = if cond.priming { primed_temperature(&counts, cfg) } else { 0 };
+        // Compete: best match, ties going to the kernel that has won least. Then the runner-up.
+        let score = |k: usize| (counts[k], std::cmp::Reverse(wins[k]));
+        let winner = (0..kernels).max_by_key(|&k| score(k)).unwrap();
+        let runner_up = (0..kernels).filter(|&k| k != winner).max_by_key(|&k| score(k)).unwrap();
+        let learners = if !competing { 0..kernels } else { 0..1 + cond.anti as usize };
+        for n in learners {
+            let k = if competing { [winner, runner_up][n] } else { n };
+            let strengthen = if competing { n == 0 } else { k % CLASSES == teacher };
+            let skip = !competing && !strengthen && rng.gen_range(0..CLASSES - 1) != 0;
+            let level = counts[k] as i64 + temperature as i64;
+            // Near misses learn only by strengthening; a runner-up must really fire to be pushed away.
+            let needed = if strengthen { units[k].plateau } else { cfg.threshold };
+            if skip || level < needed as i64 {
                 continue;
             }
+            let unit = &mut units[k];
             wins[k] += 1;
             let before = unit.input_mask.clone();
-            if cond == Condition::NoMemory {
+            if cond.learner == Learner::NoMemory {
                 if strengthen {
                     x.mask_move_random_connected_and_not_set(0, &mut unit.input_mask, &mut rng);
                 } else {
@@ -197,13 +245,13 @@ fn train_location(kernels: usize, context: &[usize], input: &Bits, labels: &[usi
                 }
             } else {
                 let inhibit = if strengthen { &clear } else { &inhibited };
-                unit.try_fire(&KernelContext { input: &x, inhibit, temperature: 0, phase: 0 }, &mut out, &mut rng);
+                unit.try_fire(&KernelContext { input: &x, inhibit, temperature, phase: 0 }, &mut out, &mut rng);
             }
             if unit.input_mask.as_words() == before.as_words() {
                 continue;
             }
             moves += 1;
-            if matches!(cond, Condition::Random | Condition::CompeteRandom) {
+            if matches!(cond.learner, Learner::Random | Learner::CompeteRandom) {
                 // Undo the rule's move and make a random one instead.
                 let changed = |now: bool| (0..bits).find(|&b| before.bit_get(b) != unit.input_mask.bit_get(b) && unit.input_mask.bit_get(b) == now).unwrap();
                 let (from, to) = (changed(false), changed(true));
@@ -241,8 +289,10 @@ fn layer(depth: usize, input: &Bits, labels: &[usize], apply_to: &[&Bits], cfg: 
         for (set, out) in apply_to.iter().zip(&mut outputs) {
             for i in 0..set.len() {
                 let x = gather(set.row(i), &context);
-                for (k, unit) in trained.kernels.iter().enumerate() {
-                    if unit.fires(&x) {
+                let counts: Vec<usize> = trained.kernels.iter().map(|u| u.count(&x)).collect();
+                let temperature = if cond.priming { primed_temperature(&counts, cfg) } else { 0 };
+                for (k, &count) in counts.iter().enumerate() {
+                    if count as i64 + temperature as i64 >= cfg.threshold as i64 {
                         out.data[i * out.words + location * shape.words + k / 64] |= 1 << (k % 64);
                     }
                 }
@@ -352,7 +402,7 @@ fn firing(x: &Bits) -> f64 {
 }
 
 /// Picks each layer's setting bottom up on held-out training images (softmax readout of that layer).
-fn tune(train: &Set, cond: Condition) -> Vec<Config> {
+fn tune(train: &Set, name: &str, cond: Condition) -> Vec<Config> {
     let fit_labels = &train.labels[..TUNE_FIT];
     let eval_labels = &train.labels[train.labels.len() - TUNE_EVAL..];
     let mut fit = train.patches.slice(0, TUNE_FIT);
@@ -361,9 +411,10 @@ fn tune(train: &Set, cond: Condition) -> Vec<Config> {
     for depth in 0..LAYERS.len() {
         let mut grid = Vec::new();
         for connections in [4, 8, 16] {
-            for quarters in 1..=4 {
-                let gains: &[u8] = if matches!(cond, Condition::Off | Condition::NoMemory) { &[1] } else { &[1, 3] };
-                grid.extend(gains.iter().map(|&gain| Config { connections, threshold: connections * quarters / 4, gain }));
+            for step in 0..4 {
+                let gains: &[u8] = if matches!(cond.learner, Learner::Off | Learner::NoMemory) { &[1] } else { &[1, 3] };
+                let (threshold, target) = if cond.priming { (connections / 2, [5, 10, 20, 40][step]) } else { (connections * (step + 1) / 4, 0) };
+                grid.extend(gains.iter().map(|&gain| Config { connections, threshold, gain, target }));
             }
         }
         let accs = parallel(&grid, |&cfg| {
@@ -371,7 +422,7 @@ fn tune(train: &Set, cond: Condition) -> Vec<Config> {
             accuracy(&softmax_readout(&out[0], fit_labels, 3, 0), &out[1], eval_labels)
         });
         let best = (0..grid.len()).max_by(|&a, &b| accs[a].total_cmp(&accs[b])).unwrap();
-        println!("  {cond:?} layer {}: {:?} validation {:.2} (range {:.2} to {:.2})", depth + 1, grid[best], accs[best],
+        println!("  {name} layer {}: {:?} validation {:.2} (range {:.2} to {:.2})", depth + 1, grid[best], accs[best],
             accs.iter().cloned().fold(f64::MAX, f64::min), accs[best]);
         chosen.push(grid[best]);
         let mut out = layer(depth, &fit, fit_labels, &[&fit, &eval], grid[best], cond, 1000).0;
@@ -387,11 +438,10 @@ fn main() {
     let seeds: u64 = args.get(2).map_or(3, |s| s.parse().unwrap());
     let (train, test) = (load(dir, "train"), load(dir, "t10k"));
 
-    for cond in CONDITIONS {
-        if args.len() > 3 && !args[3..].contains(&format!("{cond:?}")) {
-            continue;
-        }
-        let configs = tune(&train, cond);
+    let names = if args.len() > 3 { args[3..].to_vec() } else { LEARNERS.iter().map(|l| format!("{l:?}")).collect() };
+    for name in names {
+        let cond = Condition::parse(&name);
+        let configs = tune(&train, &name, cond);
         let ids: Vec<u64> = (0..seeds).collect();
         // Per seed: (count, softmax) for each layer alone, then for all layers read together.
         let runs = parallel(&ids, |&seed| {
@@ -417,12 +467,12 @@ fn main() {
             results.push(read(&Bits::beside(&wide_tr.iter().collect::<Vec<_>>()), &Bits::beside(&wide_te.iter().collect::<Vec<_>>())));
             (results, stats)
         });
-        let names = ["layer 1", "layer 2", "layer 3", "all layers", "one wide layer"];
-        for (i, name) in names.iter().enumerate() {
+        let rows = ["layer 1", "layer 2", "layer 3", "all layers", "one wide layer"];
+        for (i, row) in rows.iter().enumerate() {
             let (cm, cs) = mean_sd(&runs.iter().map(|r| r.0[i].0).collect::<Vec<_>>());
             let (sm, ss) = mean_sd(&runs.iter().map(|r| r.0[i].1).collect::<Vec<_>>());
             let extra = runs[0].1.get(i).map_or(String::new(), |(f, m)| format!("  firing {f:.0}%, moves/kernel {m:.0}"));
-            println!("{cond:?} {name}: count {cm:.2} +/- {cs:.2}  softmax {sm:.2} +/- {ss:.2}{extra}");
+            println!("{name} {row}: count {cm:.2} +/- {cs:.2}  softmax {sm:.2} +/- {ss:.2}{extra}");
         }
     }
 }

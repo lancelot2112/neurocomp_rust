@@ -29,9 +29,11 @@
 //!
 //! `shift=4` moves every digit by up to 4 pixels each way and `rotate=30` turns it by up to 30
 //! degrees either way. Each image is moved once, at random, in both training and test images.
+//! `tune=DIR` picks the settings on the training images in DIR instead. `first_seed=N` starts the
+//! final runs at seed N. Tuning never reads test images and always uses seed 1000.
 //! `preview` prints a few of the resulting digits and stops.
 //!
-//! Usage: cargo run --release --example mnist_layers -- <mnist dir> <seeds> [shift=N] [rotate=N] [preview] [condition ...]
+//! Usage: cargo run --release --example mnist_layers -- <mnist dir> <seeds> [shift=N] [rotate=N] [tune=DIR] [first_seed=N] [preview] [condition ...]
 
 use neurocomp::bitvec::BitVector;
 use neurocomp::kernel::{KernelContext, KernelTrait, MemoryKernel};
@@ -498,6 +500,9 @@ fn main() {
     let option = |name: &str| args.iter().find_map(|a| a.strip_prefix(name)).map_or(0, |v| v.parse::<i32>().unwrap());
     let (shift, rotate) = (option("shift="), option("rotate=") as f32);
     let (train, test) = (load(dir, "train", shift, rotate), load(dir, "t10k", shift, rotate));
+    let tune_dir = args.iter().find_map(|a| a.strip_prefix("tune="));
+    let tuning = tune_dir.map(|d| load(d, "train", shift, rotate));
+    let first_seed = option("first_seed=") as u64;
     println!("shift up to {shift} pixels, rotate up to {rotate} degrees");
     let on = |x: &Bits| x.data.iter().map(|w| w.count_ones() as f64).sum::<f64>() / x.len() as f64;
     println!("pixels on per image: train {:.1}, test {:.1}", on(&train.pixels), on(&test.pixels));
@@ -515,8 +520,8 @@ fn main() {
     let names = if !given.is_empty() { given } else { LEARNERS.iter().map(|l| format!("{l:?}")).collect() };
     for name in names {
         let cond = Condition::parse(&name);
-        let configs = tune(&train, &name, cond);
-        let ids: Vec<u64> = (0..seeds).collect();
+        let configs = tune(tuning.as_ref().unwrap_or(&train), &name, cond);
+        let ids: Vec<u64> = (first_seed..first_seed + seeds).collect();
         // Per seed: (count, softmax) for each layer alone, then for all layers read together.
         let runs = parallel(&ids, |&seed| {
             let (mut tr, mut te) = (vec![train.patches.clone()], vec![test.patches.clone()]);
@@ -546,6 +551,10 @@ fn main() {
             let (cm, cs) = mean_sd(&runs.iter().map(|r| r.0[i].0).collect::<Vec<_>>());
             let (sm, ss) = mean_sd(&runs.iter().map(|r| r.0[i].1).collect::<Vec<_>>());
             let extra = runs[0].1.get(i).map_or(String::new(), |(f, m)| format!("  firing {f:.0}%, moves/kernel {m:.0}"));
+            if i >= LAYERS.len() {
+                let each: Vec<String> = runs.iter().map(|r| format!("{:.3}", r.0[i].1)).collect();
+                println!("{name} {row} per seed, softmax: {}", each.join(" "));
+            }
             println!("{name} {row}: count {cm:.2} +/- {cs:.2}  softmax {sm:.2} +/- {ss:.2}{extra}");
         }
     }

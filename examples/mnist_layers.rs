@@ -30,10 +30,11 @@
 //! `shift=4` moves every digit by up to 4 pixels each way and `rotate=30` turns it by up to 30
 //! degrees either way. Each image is moved once, at random, in both training and test images.
 //! `tune=DIR` picks the settings on the training images in DIR instead. `first_seed=N` starts the
-//! final runs at seed N. Tuning never reads test images and always uses seed 1000.
+//! final runs at seed N. Tuning never reads test images. It uses seed 1000, or
+//! averages each setting over seeds 1000 to 1000+N-1 with `tune_seeds=N`.
 //! `preview` prints a few of the resulting digits and stops.
 //!
-//! Usage: cargo run --release --example mnist_layers -- <mnist dir> <seeds> [shift=N] [rotate=N] [tune=DIR] [first_seed=N] [preview] [condition ...]
+//! Usage: cargo run --release --example mnist_layers -- <mnist dir> <seeds> [shift=N] [rotate=N] [tune=DIR] [tune_seeds=N] [first_seed=N] [preview] [condition ...]
 
 use neurocomp::bitvec::BitVector;
 use neurocomp::kernel::{KernelContext, KernelTrait, MemoryKernel};
@@ -463,7 +464,7 @@ fn firing(x: &Bits) -> f64 {
 }
 
 /// Picks each layer's setting bottom up on held-out training images (softmax readout of that layer).
-fn tune(train: &Set, name: &str, cond: Condition) -> Vec<Config> {
+fn tune(train: &Set, name: &str, cond: Condition, seeds: u64) -> Vec<Config> {
     let fit_labels = &train.labels[..TUNE_FIT];
     let eval_labels = &train.labels[train.labels.len() - TUNE_EVAL..];
     let mut fit = train.patches.slice(0, TUNE_FIT);
@@ -478,10 +479,12 @@ fn tune(train: &Set, name: &str, cond: Condition) -> Vec<Config> {
                 grid.extend(gains.iter().map(|&gain| Config { connections, threshold, gain, target }));
             }
         }
-        let accs = parallel(&grid, |&cfg| {
-            let (out, _) = layer(depth, &fit, fit_labels, &[&fit, &eval], cfg, cond, 1000);
-            accuracy(&softmax_readout(&out[0], fit_labels, 3, 0), &out[1], eval_labels)
+        let jobs: Vec<(Config, u64)> = grid.iter().flat_map(|&cfg| (0..seeds).map(move |s| (cfg, s))).collect();
+        let each = parallel(&jobs, |&(cfg, s)| {
+            let (out, _) = layer(depth, &fit, fit_labels, &[&fit, &eval], cfg, cond, 1000 + s);
+            accuracy(&softmax_readout(&out[0], fit_labels, 3, s), &out[1], eval_labels)
         });
+        let accs: Vec<f64> = each.chunks(seeds as usize).map(|c| c.iter().sum::<f64>() / seeds as f64).collect();
         let best = (0..grid.len()).max_by(|&a, &b| accs[a].total_cmp(&accs[b])).unwrap();
         println!("  {name} layer {}: {:?} validation {:.2} (range {:.2} to {:.2})", depth + 1, grid[best], accs[best],
             accs.iter().cloned().fold(f64::MAX, f64::min), accs[best]);
@@ -520,7 +523,7 @@ fn main() {
     let names = if !given.is_empty() { given } else { LEARNERS.iter().map(|l| format!("{l:?}")).collect() };
     for name in names {
         let cond = Condition::parse(&name);
-        let configs = tune(tuning.as_ref().unwrap_or(&train), &name, cond);
+        let configs = tune(tuning.as_ref().unwrap_or(&train), &name, cond, (option("tune_seeds=") as u64).max(1));
         let ids: Vec<u64> = (first_seed..first_seed + seeds).collect();
         // Per seed: (count, softmax) for each layer alone, then for all layers read together.
         let runs = parallel(&ids, |&seed| {
